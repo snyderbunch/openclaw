@@ -34,6 +34,7 @@ export function readToolSurfaceCheckpoint(entries: SessionEntry[]) {
   const data = entry?.type === "custom" ? entry.data : undefined;
   return isRecord(data) && Array.isArray(data.tools)
     ? {
+        prefix: data.prefix,
         routeKey: data.routeKey,
         historyId: data.historyId,
         toolPolicy: data.toolPolicy,
@@ -46,7 +47,7 @@ export function readToolSurfaceCheckpoint(entries: SessionEntry[]) {
 }
 
 /** Array and scalar readers retire a pin on every newer checkpoint or model change. */
-export function selectToolSurfaceCheckpoint<T extends { type: string }>(
+function selectToolSurfaceCheckpoint<T extends { type: string }>(
   entries: readonly T[],
   isCheckpoint: (entry: T) => boolean,
 ): T | undefined {
