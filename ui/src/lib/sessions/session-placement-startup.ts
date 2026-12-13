@@ -254,6 +254,7 @@ export async function startSessionPlacementInitialTurn(
   const cleanupOnCancellation = params.cleanupOnCancellation ?? (() => true);
   let dispatchReply: PlacementReadResult | undefined;
   let dispatchFailure: { error: unknown } | undefined;
+  let dispatchCompletion: Promise<void> | undefined;
   let dispatchError = "";
   const resolvePlacement = async (
     mode: SessionPlacementStartMode,
@@ -282,6 +283,14 @@ export async function startSessionPlacementInitialTurn(
         PENDING_PLACEMENT_STATES.has(result.placement.state);
       next = undefined;
       if (result.status === "missing") {
+        // A concurrent read can precede dispatch's session publication.
+        // Settle that write before treating its target as missing.
+        if (dispatchCompletion) {
+          await dispatchCompletion;
+          dispatchCompletion = undefined;
+          next = result;
+          continue;
+        }
         return { status: "missing" };
       }
       if (result.status === "rejected") {
@@ -408,7 +417,7 @@ export async function startSessionPlacementInitialTurn(
   if (params.mode !== "resend" && !requiredTarget && resolution.status === "dispatch") {
     // Keep dispatch's completion contract; input custody need only wait for its
     // recorded destination, never for the worker to become active.
-    void (async () => {
+    dispatchCompletion = (async () => {
       try {
         const dispatched = await client.request<SessionsDispatchResult>(
           "sessions.dispatch",
@@ -458,12 +467,30 @@ export async function startSessionPlacementInitialTurn(
       error: "Session identity is unavailable. Retry.",
     };
   }
+  // A device folder belongs to the session the Gateway created, not to a refused message.
+  // Reclaim addresses the key, so it runs only for this session confirmed without a folder;
+  // a replacement, a moved placement or an inconclusive read keeps the session.
+  const keepsRefusedPlacement = async () => {
+    if (params.target.kind !== "device") {
+      return false;
+    }
+    try {
+      const session = (await requests.describe({ key: params.key }, { refresh: true, client }))
+        ?.session;
+      return session?.sessionId !== sessionId || Boolean(session.deviceFolder);
+    } catch {
+      return true;
+    }
+  };
   const rejectBeforeDelivery = async (
     error: string,
     status: "send-not-started" | "send-definitive-rejected",
+    refused = false,
   ): Promise<SessionPlacementStartOutcome> => {
     const cleanupError =
-      params.mode === "resend" ? undefined : await reclaimSessionPlacement(client, params);
+      params.mode === "resend" || (refused && (await keepsRefusedPlacement()))
+        ? undefined
+        : await reclaimSessionPlacement(client, params);
     return {
       status,
       messageId,
@@ -525,7 +552,7 @@ export async function startSessionPlacementInitialTurn(
       return rejectBeforeDelivery(formatUiError(error), "send-not-started");
     }
     if (!isAmbiguousDispatchError(error)) {
-      return rejectBeforeDelivery(formatUiError(error), "send-definitive-rejected");
+      return rejectBeforeDelivery(formatUiError(error), "send-definitive-rejected", true);
     }
     return {
       status: "send-rejected",

@@ -282,6 +282,7 @@ export type ReplyPayloadMetadata = {
   replyMediaSelectionChanged?: true;
   /** Ordered per-source failures retained until transcript/display projection. */
   assistantMediaFailures?: ReplyMediaFailure[];
+  assistantMediaFailureSources?: ReadonlyMap<ReplyMediaFailure, string>;
   /** The runtime owns the transcript decision for this assistant payload. */
   assistantTranscriptOwned?: boolean;
   /** The local source observer confirmed this model reply in committed chat history. */
@@ -375,6 +376,8 @@ export type ReplyPayloadMetadata = {
   providerFailure?: {
     reason: FailoverReason | null;
     rawError?: string;
+    /** Absolute Retry-After observed at the terminal provider failure. */
+    rateLimitResetAt?: number;
     rateLimitRetriesExhausted?: number;
   };
   /** The warning owner observed this tool failure; presentation text is not evidence. */

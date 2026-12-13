@@ -8,7 +8,10 @@ import { chatItemGroups } from "./chat-agent-run-grouping.ts";
 import { buildChatItems } from "./chat-thread-build.ts";
 import { createProps, makeMessage } from "./chat-thread.test-support.ts";
 import { readProjectedContinuation } from "./chat-turn-boundary.ts";
-import { projectTranscriptChain } from "./components/chat-transcript-message-index.ts";
+import {
+  projectTranscriptChain,
+  projectTranscriptIndex,
+} from "./components/chat-transcript-message-index.ts";
 import { rememberLiveTerminalRun } from "./terminal-message-identity.ts";
 import { resolveChatProjectionRunId } from "./tool-stream-snapshot.ts";
 
@@ -51,6 +54,7 @@ function fixture(messages: unknown[], activeRunIds: string[], localRunId: string
     activeRunIds,
     runWorking: activeRunIds.length > 0,
     searchActive: false,
+    showToolCalls: true,
   };
   return { items, options, runId, chain: projectTranscriptChain(items, options) };
 }
@@ -58,6 +62,61 @@ const frames = (chain: ReturnType<typeof projectTranscriptChain>) =>
   chain.transcriptItems.filter((item) => item.kind === "agent-run-frame");
 
 describe("background run lifecycle projection", () => {
+  it.each([
+    { status: "completed", active: false, prompt: true, frame: undefined },
+    { status: "completed", active: false, prompt: false, frame: undefined },
+    { status: "completed", active: true, prompt: true, frame: "active" },
+    { status: "failed", active: false, prompt: true, frame: "completed" },
+  ])(
+    "projects reaction work with status=$status, active=$active, prompt loaded=$prompt",
+    ({ status, active, prompt, frame }) => {
+      const runId = "reaction";
+      const callId = "reaction-call";
+      const messages = [
+        ...(prompt ? [makeMessage("prompt", 1, { role: "user", runId })] : []),
+        makeMessage("call", 2, {
+          runId,
+          content: [
+            { type: "toolCall", id: callId, name: "message", arguments: { action: "react" } },
+          ],
+          activity: [
+            {
+              itemId: `tool:${callId}`,
+              toolCallId: callId,
+              kind: "tool",
+              name: "message",
+              title: "React to message",
+              phase: "end",
+              status,
+              hideFromChannelProgress: status === "completed",
+            },
+          ],
+        }),
+        ...(status === "failed"
+          ? [
+              makeMessage("result", 3, {
+                role: "toolResult",
+                runId,
+                toolCallId: callId,
+                toolName: "message",
+                content: "Reaction failed.",
+                isError: true,
+              }),
+            ]
+          : []),
+      ];
+      const result = fixture(messages, active ? [runId] : []);
+      expect(frames(result.chain).map(({ outcome }) => outcome.kind)).toEqual(frame ? [frame] : []);
+      const index = projectTranscriptIndex(result.chain, new Map(), {
+        assistantName: "Assistant",
+        currentAgentId: "main",
+      });
+      expect(
+        index.rows.some((row) => row.kind === "item" && row.item.kind === "activity-run"),
+      ).toBe(false);
+    },
+  );
+
   it.each([false, true])(
     "keeps an active tool run without a local send, compaction=%s",
     (compaction) => {
@@ -187,6 +246,21 @@ describe("background run lifecycle projection", () => {
 describe("self-woken continuation projection", () => {
   const row = (id: string, seq: number, runId: string, fields: Record<string, unknown> = {}) =>
     makeMessage(id, seq, { runId, timestamp: seq * 60_000, ...fields });
+  const answeredTurn = (content = "Long final answer") => [
+    row("ask", 1, "ask", { role: "user", content: "Review the change" }),
+    row("answer", 2, "ask", { content, stopReason: "stop" }),
+  ];
+  function historyFrames(sessionKey: string, messages: unknown[], showToolCalls = true) {
+    const items = buildChatItems(createProps({ sessionKey, messages, showToolCalls }));
+    return frames(
+      projectTranscriptChain(items, {
+        sessionKey,
+        messages,
+        runWorking: false,
+        searchActive: false,
+      }),
+    );
+  }
   const wake = (source: string, seq: number, runId: string) =>
     row(`${runId}-call`, seq, runId, {
       stopReason: "toolUse",
@@ -222,8 +296,7 @@ describe("self-woken continuation projection", () => {
   it("continues the answered block below a Resumed rule per wake, until the next prompt", () => {
     const sessionKey = "agent:main:dashboard:continuation";
     const messages = [
-      row("ask", 1, "ask", { role: "user", content: "Review the change" }),
-      row("answer", 2, "ask", { content: "Long final answer", stopReason: "stop" }),
+      ...answeredTurn(),
       wake("exec", 3, "late"),
       result(4, "late"),
       wake("subagent", 5, "settle"),
@@ -232,14 +305,7 @@ describe("self-woken continuation projection", () => {
       row("next", 8, "next", { role: "user", content: "Thanks" }),
       row("reply", 9, "next", { content: "Anytime.", stopReason: "stop" }),
     ];
-    const items = buildChatItems(createProps({ sessionKey, messages, showToolCalls: true }));
-    const chain = projectTranscriptChain(items, {
-      sessionKey,
-      messages,
-      runWorking: false,
-      searchActive: false,
-    });
-    const [first, second, ...rest] = frames(chain);
+    const [first, second, ...rest] = historyFrames(sessionKey, messages);
     expect(rest).toEqual([]);
     // One block per prompt; the earlier answer stays visible in place.
     expect(first!.parts.map((part) => [part.kind, chatItemGroups(part)[0]?.runId])).toEqual([
@@ -259,20 +325,12 @@ describe("self-woken continuation projection", () => {
   it("keeps the Resumed rule when tool calls hide the row that carries it", () => {
     const sessionKey = "agent:main:dashboard:continuation-hidden-tools";
     const messages = [
-      row("ask", 1, "ask", { role: "user", content: "Review the change" }),
-      row("answer", 2, "ask", { content: "Long final answer", stopReason: "stop" }),
+      ...answeredTurn(),
       wake("exec", 3, "late"),
       result(4, "late"),
       row("late-answer", 5, "late", { content: "Command finished.", stopReason: "stop" }),
     ];
-    const items = buildChatItems(createProps({ sessionKey, messages, showToolCalls: false }));
-    const chain = projectTranscriptChain(items, {
-      sessionKey,
-      messages,
-      runWorking: false,
-      searchActive: false,
-    });
-    const [first, ...rest] = frames(chain);
+    const [first, ...rest] = historyFrames(sessionKey, messages, false);
     expect(rest).toEqual([]);
     // The hidden tool row stays as the part that opens with the Resumed rule.
     expect(
@@ -288,8 +346,7 @@ describe("self-woken continuation projection", () => {
     const completion = { runId: "child", sessionKey: "agent:main:subagent:w", label: "W" };
     const other = { runId: "other", sessionKey: "agent:main:subagent:other", label: "Other" };
     const messages = [
-      row("ask", 1, "ask", { role: "user", content: "Review the change" }),
-      row("answer", 2, "ask", { content: "Long final answer", stopReason: "stop" }),
+      ...answeredTurn(),
       settleReceipt([
         interactive
           ? { runId: "child", sessionKey: "agent:main:dashboard:planning", label: "Planning" }
@@ -308,14 +365,7 @@ describe("self-woken continuation projection", () => {
     ];
     for (const showToolCalls of [true, false]) {
       const sessionKey = `agent:main:dashboard:settle-receipt-${steer}-${interactive}-${showToolCalls}`;
-      const items = buildChatItems(createProps({ sessionKey, messages, showToolCalls }));
-      const chain = projectTranscriptChain(items, {
-        sessionKey,
-        messages,
-        runWorking: false,
-        searchActive: false,
-      });
-      const [first, ...rest] = frames(chain);
+      const [first, ...rest] = historyFrames(sessionKey, messages, showToolCalls);
       expect(rest).toEqual([]);
       expect(
         first!.parts.map((part) =>
@@ -337,11 +387,7 @@ describe("self-woken continuation projection", () => {
 
   it("keeps a silent child-chat receipt with its live turn and away from the next run", () => {
     const sessionKey = "agent:main:dashboard:quiet-settle";
-    const beforeReply = [
-      row("ask", 1, "ask", { role: "user", content: "Review the change" }),
-      row("answer", 2, "ask", { content: "I will check with the other chat.", stopReason: "stop" }),
-      settleReceipt([]),
-    ];
+    const beforeReply = [...answeredTurn("I will check with the other chat."), settleReceipt([])];
     for (const streaming of [false, true]) {
       const live = buildChatItems(
         createProps({
@@ -378,24 +424,16 @@ describe("self-woken continuation projection", () => {
       }),
       row("done", 6, "announce", { content: "The release review is done.", stopReason: "stop" }),
     ];
-    const completed = buildChatItems(createProps({ sessionKey, messages, showToolCalls: true }));
-    expect(
-      frames(
-        projectTranscriptChain(completed, {
-          sessionKey,
-          messages,
-          runWorking: false,
-          searchActive: false,
-        }),
-      ).map(({ runId }) => runId),
-    ).toEqual(["ask", "announce"]);
+    expect(historyFrames(sessionKey, messages).map(({ runId }) => runId)).toEqual([
+      "ask",
+      "announce",
+    ]);
   });
 
   it("opens an agent turn for a completion that arrives after the answer", () => {
     const completion = { runId: "child", sessionKey: "agent:main:subagent:w", label: "W" };
     const messages = [
-      row("ask", 1, "ask", { role: "user", content: "Review the change" }),
-      row("answer", 2, "ask", { content: "Long final answer", stopReason: "stop" }),
+      ...answeredTurn(),
       row("receipt", 3, "announce", {
         phase: "commentary",
         content: [{ type: "subagent_completion" }],
@@ -406,17 +444,8 @@ describe("self-woken continuation projection", () => {
     // Before and after the parent writes anything, the receipt heads its own turn.
     for (const visible of [messages.slice(0, 3), messages]) {
       const sessionKey = `agent:main:dashboard:late-receipt-${visible.length}`;
-      const items = buildChatItems(
-        createProps({ sessionKey, messages: visible, showToolCalls: true }),
-      );
-      const chain = projectTranscriptChain(items, {
-        sessionKey,
-        messages: visible,
-        runWorking: false,
-        searchActive: false,
-      });
       expect(
-        frames(chain).map((frame) => [
+        historyFrames(sessionKey, visible).map((frame) => [
           frame.runId,
           frame.parts
             .flatMap(chatItemGroups)
